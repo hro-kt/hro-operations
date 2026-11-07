@@ -1469,6 +1469,10 @@ def backtest(db, d_from: str, d_to: str, cfg: FlowConfig, *,
         ninki_of = {r["umaban"]: i for i, r in enumerate(
             sorted((r for r in rs if tan_of(r["t1"])),
                    key=lambda r: (tan_of(r["t1"]), r["umaban"])), 1)}
+        # ★起点時点の人気(同じ並べ方)。決定時点の人気との差 = 人気をどれだけ駆け上がったか。
+        ninki0_of = {r["umaban"]: i for i, r in enumerate(
+            sorted((r for r in rs if tan_of(r["t0"])),
+                   key=lambda r: (tan_of(r["t0"]), r["umaban"])), 1)}
         # ★レースの属性: 1番人気の強さ。「明らかに人気馬が勝つレース」を見送れるかを
         #   測る軸。fav_tan = 決定時点の1番人気の単勝オッズ、fav_flow = その馬自身の
         #   終盤フロー(人気馬に締切直前の金が入っているか)。スコアと同じ式で計算する。
@@ -1527,6 +1531,7 @@ def backtest(db, d_from: str, d_to: str, cfg: FlowConfig, *,
                                 "chokyo_rank": chokyo_rank.get(x["umaban"]),
                                 "chokyo_n": len(chokyo_rank),
                                 "fav_tan": fav_tan, "fav_flow": fav_flow,
+                                "ninki0": ninki0_of.get(x["umaban"]), "tan0": t0,
                                 "amount": amount, "payout": amount, "note": "返還"})
                 continue
             pay = x["pay"]
@@ -1543,6 +1548,7 @@ def backtest(db, d_from: str, d_to: str, cfg: FlowConfig, *,
                             "chokyo_rank": chokyo_rank.get(x["umaban"]),
                             "chokyo_n": len(chokyo_rank),
                             "fav_tan": fav_tan, "fav_flow": fav_flow,
+                            "ninki0": ninki0_of.get(x["umaban"]), "tan0": t0,
                             "amount": amount, "payout": payout,
                             "note": "的中" if payout else "外れ"})
 

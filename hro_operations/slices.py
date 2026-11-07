@@ -152,6 +152,22 @@ def _bucket_favflow(d) -> str:
     return "4 人気馬に金が入った(>=+0.05)"
 
 
+def _bucket_climb(d) -> str:
+    """起点→決定時点で人気が何段上がったか(正 = 上がった)。"""
+    n0, n1 = d.get("ninki0"), d.get("ninki")
+    try:
+        c = int(n0) - int(n1)
+    except (TypeError, ValueError):
+        return "0 不明"
+    if c <= 0:
+        return "1 上がらず(0以下)"
+    if c == 1:
+        return "2 1段"
+    if c <= 3:
+        return "3 2-3段"
+    return "4 4段以上"
+
+
 AXES = {
     "tan": ("決定時点の単勝オッズ", lambda d: _bucket_odds(float(d["tan"]))),
     "fuku": ("決定時点の複勝オッズ", lambda d: _bucket_odds(float(d["fuku"]))),
@@ -179,6 +195,8 @@ AXES = {
     # ★レースの属性(全頭共通)。「人気馬で決まりそうなレース」を見送れるか
     "fav": ("1番人気の単勝オッズ(決定時点)", _bucket_fav),
     "favflow": ("1番人気自身の終盤フロー", _bucket_favflow),
+    "climb": ("起点→決定時点の人気の上昇段数", _bucket_climb),
+    "tan0": ("起点時点の単勝オッズ", lambda d: _bucket_odds(float(d["tan0"]))),
     "score": ("スコアの大きさ(閾値からの超過)", None),   # 閾値相対なので別扱い
 }
 

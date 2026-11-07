@@ -20,3 +20,11 @@ def test_favflow_axis_sign():
     ds = [_d("r1", 1.3, 0.2, 0), _d("r2", 3.0, -0.2, 0)]
     names = {r["name"] for r in slice_details(ds, "favflow", min_bets=99)}
     assert names == {"4 人気馬に金が入った(>=+0.05)", "1 人気馬から金が抜けた(<-0.05)"}
+
+
+def test_climb_axis():
+    base = {"rid": "r", "umaban": "01", "score": 0.1, "amount": 100, "payout": 0, "note": "外れ"}
+    ds = [{**base, "ninki0": 12, "ninki": 8}, {**base, "ninki0": 8, "ninki": 8},
+          {**base, "ninki0": 9, "ninki": 8}, {**base, "ninki0": None, "ninki": 8}]
+    names = {r["name"] for r in slice_details(ds, "climb", min_bets=99)}
+    assert names == {"4 4段以上", "1 上がらず(0以下)", "2 1段", "0 不明"}
