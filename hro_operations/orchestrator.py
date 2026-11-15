@@ -167,6 +167,12 @@ class Child:
     adopted: bool = False       # 既に走っていたものを引き継いだ
     # ★セッション切れを理由に入れ直した時刻(monotonic)。間隔を空けるためだけに持つ。
     last_session_restart: float | None = None
+    # ★最後に(再)投入した時刻(monotonic)。入れ直した直後の子はまだ何も採れていない。
+    #   次の周回(20秒後)で「黙っている」と見て殺すと、上限まで一気に空回りする。
+    started_mono: float | None = None
+    # ★セッション切れで投げた netkeiba_check の job id。終わるまで collector を待たせ、
+    #   終わったら**すぐ**入れ直す(15分の間隔を待たない)。
+    relogin_job_id: int | None = None
 
 
 def needs_restart(step: Step, status: str | None, child: Child, *,
@@ -399,6 +405,10 @@ class OrchestratorConfig:
     # ★セッションが切れていたら、入れ直す前に netkeiba-check を投げて
     #   ログインを取り直させる。再ログインの手段があるのに人へ投げない。
     relogin_on_dead_session: bool = True
+    # ★入れ直した子を「黙っている」と判定しない猶予。古い job が降りるのを待ち
+    #   (agent は降りきるまで新しい方を起動しない)、ブラウザを立ち上げて最初の
+    #   保存まで。silent_seconds(180) より長く取る。
+    revive_grace_seconds: float = 300.0
     poll_seconds: float = 20.0
     drain_seconds: float = 180.0       # 常駐の停止を待つ上限(JV-Link の解放待ち)
     finish_timeout_seconds: float = 3600.0
@@ -597,7 +607,21 @@ def _revive_silent(conn, children: list[Child], cfg: OrchestratorConfig) -> None
             _log(f"★{src} が黙っていますが、再投入の上限({cfg.max_restarts})に"
                  "達しています。手で確認してください")
             continue
-        if _job_dead_session(conn, c.job_id):
+        # ★入れ直した直後は猶予を置く。ブラウザ起動・ページを開く・最初の保存まで
+        #   時間がかかる。猶予なしだと 20秒後に「黙っている」と見て新しい子を殺し、
+        #   上限(3回)を1分で使い切っていた(2026-11-15)。
+        if (c.started_mono is not None
+                and _now_mono() - c.started_mono < cfg.revive_grace_seconds):
+            continue
+        if c.relogin_job_id is not None:
+            # ★ログインの取り直しを投げてある。終わるまで待ち、終わったら即入れ直す。
+            st = _status(conn, c.relogin_job_id)
+            if st not in _TERMINAL:
+                continue
+            _log(f"★ログインの取り直し(job#{c.relogin_job_id})が {st} で終わりました。"
+                 f"{src} を入れ直します")
+            c.relogin_job_id = None
+        elif _job_dead_session(conn, c.job_id):
             # ★止めてはいけない。state ファイルを差し替えれば**再起動で直る**
             #   (手でログインし直して VM へコピーする、あの手順)。
             #   2026-10-17 の問題は「入れ直したこと」ではなく「3分おきに入れ直して
@@ -611,11 +635,12 @@ def _revive_silent(conn, children: list[Child], cfg: OrchestratorConfig) -> None
             if cfg.relogin_on_dead_session:
                 jid = _enqueue(conn, Step("netkeiba のログイン確認", "netkeiba_check",
                                           "vm", {}), cfg.job_id)
+                c.relogin_job_id = jid
                 _log(f"★{src} はセッションが切れています(job#{c.job_id})。"
                      f"先に job#{jid} でログインを取り直させます"
                      "(NETKEIBA_LOGIN_ID / NETKEIBA_PASSWORD が未設定なら"
                      "確認だけで終わるので、手で netkeiba-login してください)")
-                continue        # ★state が新しくなってから入れ直す(次の周回)
+                continue        # ★state が新しくなってから入れ直す(check の終了後)
             _log(f"★{src} はセッションが切れています(job#{c.job_id})。"
                  "入れ直しますが、**ログインを取り直さない限り直りません**。"
                  "netkeiba-login で state を作り直すか、"
@@ -625,8 +650,10 @@ def _revive_silent(conn, children: list[Child], cfg: OrchestratorConfig) -> None
              f"(job#{c.job_id})。立て直します({c.restarts + 1}/{cfg.max_restarts})")
         _cancel(conn, c.job_id)
         c.job_id = _enqueue(conn, c.step, cfg.job_id)
+        c.started_mono = _now_mono()
         c.restarts += 1
-        _log(f"▶ {c.step.name}: job#{c.job_id} を入れ直しました")
+        _log(f"▶ {c.step.name}: job#{c.job_id} を入れ直しました"
+             "(古い job が降りきってから起動します)")
 
 
 def _monitor(conn, children: list[Child], cfg: OrchestratorConfig,
@@ -678,6 +705,7 @@ def _monitor(conn, children: list[Child], cfg: OrchestratorConfig,
             if tail:
                 _log(f"   直前のログ: …{tail[-200:]}")
             c.job_id = _enqueue(conn, c.step, cfg.job_id)
+            c.started_mono = _now_mono()
             c.restarts += 1
             _log(f"▶ {c.step.name}: job#{c.job_id} を再投入")
         # ★死んでいなくても「採れていない」なら立て直す

@@ -518,8 +518,11 @@ def test_restart_budget_is_shared_with_normal_restarts(monkeypatch):
     monkeypatch.setattr(ch, "check", lambda c, d, silent_sec=0: {"silent": ["netkeiba"]})
     conn, cfg = _FakeConn(), _silent_cfg(max_restarts=2)
     kids = _children(conn, cfg)
+    clock = [1000.0]
+    monkeypatch.setattr(orc, "_now_mono", lambda: clock[0])
     for _ in range(5):
         orc._revive_silent(conn, kids, cfg)
+        clock[0] += cfg.revive_grace_seconds + 1     # 猶予を過ぎてから次の周回
     nk = next(c for c in kids if c.step.kind == "netkeiba_odds")
     assert nk.restarts == 2
 
@@ -543,3 +546,25 @@ def test_revive_can_be_disabled(monkeypatch):
     conn, cfg = _FakeConn(), _silent_cfg(revive_silent=False)
     orc._revive_silent(conn, _children(conn, cfg), cfg)
     assert called == []
+
+
+def test_a_freshly_restarted_collector_gets_a_grace_period(monkeypatch):
+    """★2026-11-15: 入れ直した直後の子を 20秒後に「黙っている」と見て殺し、
+    上限まで一気に空回りした。猶予の間は触らない。
+    """
+    monkeypatch.setattr(orc, "_cancel", lambda c, i: None)
+    import hro_operations.collector_health as ch
+    monkeypatch.setattr(ch, "check", lambda c, d, silent_sec=0: {"silent": ["netkeiba"]})
+    conn, cfg = _FakeConn(), _silent_cfg(max_restarts=3)
+    kids = _children(conn, cfg)
+    clock = [1000.0]
+    monkeypatch.setattr(orc, "_now_mono", lambda: clock[0])
+    orc._revive_silent(conn, kids, cfg)
+    nk = next(c for c in kids if c.step.kind == "netkeiba_odds")
+    assert nk.restarts == 1
+    clock[0] += 20                                   # 次の周回(poll 20秒)
+    orc._revive_silent(conn, kids, cfg)
+    assert nk.restarts == 1, "猶予中に入れ直した"
+    clock[0] += cfg.revive_grace_seconds
+    orc._revive_silent(conn, kids, cfg)
+    assert nk.restarts == 2

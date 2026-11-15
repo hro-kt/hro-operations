@@ -167,6 +167,8 @@ def test_a_dead_session_collector_is_not_cancelled_in_a_loop(monkeypatch):
     monkeypatch.setattr(orc, "_cancel", lambda c, j: calls.__setitem__("cancel", calls["cancel"] + 1))
     monkeypatch.setattr(orc, "_enqueue", lambda c, s, p: calls.__setitem__("enqueue", calls["enqueue"] + 1) or 99)
     monkeypatch.setattr(orc, "_job_dead_session", lambda conn, jid: True)
+    status = {"v": "running"}
+    monkeypatch.setattr(orc, "_status", lambda conn, jid: status["v"])
 
     import sys as _s
     mod = type(_s)("hro_operations.collector_health")
@@ -186,10 +188,15 @@ def test_a_dead_session_collector_is_not_cancelled_in_a_loop(monkeypatch):
     orc._revive_silent(object(), [child], cfg)
     # ★初回は再ログインのジョブだけ。collector は殺さない
     assert calls == {"cancel": 0, "enqueue": 1}, calls
-    # ★直後にもう一度来ても何もしない(空転させない)
+    # ★ログインの取り直しが終わるまでは何もしない(空転させない)
     calls.clear(); calls.update({"cancel": 0, "enqueue": 0})
     orc._revive_silent(object(), [child], cfg)
     assert calls == {"cancel": 0, "enqueue": 0}, calls
+    # ★取り直しが終わったら**すぐ**入れ直す(15分の間隔を待たない、2026-11-15)
+    status["v"] = "done"
+    orc._revive_silent(object(), [child], cfg)
+    assert calls == {"cancel": 1, "enqueue": 1}, calls
+    assert child.relogin_job_id is None
 
 
 # --------------------------------------------------------------------------- #

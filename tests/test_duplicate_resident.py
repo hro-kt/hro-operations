@@ -90,7 +90,37 @@ def test_claim_rejects_duplicates_before_taking_a_job():
     assert m, "_claim が見つからない"
     body = m.group(1)
     assert "reject_duplicate_residents(conn, server)" in body
-    assert body.index("reject_duplicate_residents") < body.index("UPDATE ops_job SET status='running'")
+    assert body.index("reject_duplicate_residents") < body.index("_SQL_CLAIM")
+
+
+# --------------------------------------------------------------------------- #
+# ★降りる途中(中止要求済み)の古い常駐を理由に、入れ直した新しい方を畳まない
+# --------------------------------------------------------------------------- #
+def test_a_stopping_job_does_not_reject_its_replacement():
+    """★2026-11-15: セッション切れで立て直した netkeiba の新しい収集が、
+    古い方が降りきる前の数秒に『同じ常駐が既に走っている』で即 canceled になった。
+    中止要求が出ている running は数えない。
+    """
+    assert "AND NOT r.cancel_requested" in _SQL_REJECT_DUP
+
+
+def test_the_replacement_waits_until_the_old_one_is_gone():
+    """★畳まない代わりに**待たせる**。重ねて走らせると flow ランナーは二重に買い得る。
+    取りに行く SQL が、同じ常駐の running(中止要求の有無を問わない)がある間は取らない。
+    """
+    from hro_operations.agent import _SQL_CLAIM
+    sql = " ".join(_SQL_CLAIM.split())
+    assert "(q.args->>'resident') = 'true' AND EXISTS" in sql
+    assert "r.status = 'running' AND r.kind = q.kind AND r.id <> q.id" in sql
+    assert "cancel_requested" not in sql, "降りる途中の行もここでは待つ対象"
+    assert "FOR UPDATE SKIP LOCKED" in sql
+
+
+def test_claim_sql_parses():
+    pglast = __import__("pytest").importorskip("pglast")
+    from hro_operations.agent import _SQL_CLAIM
+    pglast.parse_sql(_SQL_CLAIM.replace("%s", "'x'"))
+    pglast.parse_sql(_SQL_REJECT_DUP.replace("%s", "'x'"))
 
 
 # --------------------------------------------------------------------------- #

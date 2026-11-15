@@ -841,8 +841,31 @@ UPDATE ops_job q
    AND EXISTS (
        SELECT 1 FROM ops_job r
         WHERE r.status = 'running' AND r.kind = q.kind AND r.id <> q.id
+          AND NOT r.cancel_requested
           AND coalesce(r.args->>'date','') = coalesce(q.args->>'date',''))
 RETURNING q.id, q.kind
+"""
+# ★中止要求が出ている running は「降りる途中」。それを理由に畳まない。
+#   オーケストレータの立て直しは cancel(古い) → enqueue(新しい) を同時に行うので、
+#   古いプロセスが実際に止まるまでの数秒〜数十秒、古い行は running のまま残る。
+#   2026-11-15: netkeiba のセッション切れで立て直した新しい収集が、この隙間で
+#   「同じ常駐が既に走っている」として即 canceled になり、復旧しなかった。
+#   → 畳まずに**待たせる**(_SQL_CLAIM が古い行の終了まで取らない)。
+
+
+_SQL_CLAIM = """
+UPDATE ops_job SET status='running', started_at=now(), heartbeat_at=now(), agent=%s
+ WHERE id = (
+   SELECT q.id FROM ops_job q
+    WHERE q.target=%s AND q.status='queued'
+      -- ★同じ常駐の古い行が降りる途中(中止要求済みで running)なら、終わるまで取らない。
+      --   重ねて走らせると flow ランナーは同じ買い目を二重に買い得る。畳むと復旧しない。
+      AND NOT ((q.args->>'resident') = 'true' AND EXISTS (
+          SELECT 1 FROM ops_job r
+           WHERE r.status = 'running' AND r.kind = q.kind AND r.id <> q.id
+             AND coalesce(r.args->>'date','') = coalesce(q.args->>'date','')))
+    ORDER BY q.requested_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING id, kind, args
 """
 
 
@@ -862,11 +885,7 @@ def _claim(conn, server: str):
     for jid, kind in reject_duplicate_residents(conn, server):
         print(f"  job#{jid} kind={kind} は同じ常駐が走っているため起動しません"
               "(二重起動は同じ買い目の二重購入につながります)", flush=True)
-    row = conn.execute(
-        "UPDATE ops_job SET status='running', started_at=now(), heartbeat_at=now(), agent=%s "
-        "WHERE id = (SELECT id FROM ops_job WHERE target=%s AND status='queued' "
-        "            ORDER BY requested_at LIMIT 1 FOR UPDATE SKIP LOCKED) "
-        "RETURNING id, kind, args", (server, server)).fetchone()
+    row = conn.execute(_SQL_CLAIM, (server, server)).fetchone()
     conn.commit()
     return row
 
