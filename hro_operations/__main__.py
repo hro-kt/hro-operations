@@ -2290,7 +2290,7 @@ def _cmd_exec_timing(args) -> int:
 
     from hro_buyer.postgres import PostgresConfig
 
-    from .exec_timing import IN_WINDOW, budget_advice, parse_log, phase_table
+    from .exec_timing import IN_WINDOW, budget_advice, parse_log, parse_races, phase_table
 
     sql = ("SELECT id, kind, requested_at, log FROM ops_job "
            " WHERE requested_at >= %s AND requested_at < %s "
@@ -2299,8 +2299,9 @@ def _cmd_exec_timing(args) -> int:
         conn.execute("SET TIME ZONE 'Asia/Tokyo'")
         rows = conn.execute(sql, (args.d_from, args.d_to)).fetchall()
 
-    done, partial, kinds = [], [], {}
+    done, partial, kinds, races = [], [], {}, []
     for _id, kind, _at, log in rows:
+        races += parse_races(log or "")
         d, p = parse_log(log or "")
         if d or p:
             kinds[kind] = kinds.get(kind, 0) + 1
@@ -2324,12 +2325,29 @@ def _cmd_exec_timing(args) -> int:
     print(f"  ※窓内● = 締切までの持ち時間に乗る相({'/'.join(IN_WINDOW)})。"
           "preselect は判断の2分前に終わっている前提なので含めない")
 
-    b = budget_advice(done, lead_seconds=args.lead_seconds,
-                      deadline_lead_seconds=args.deadline_lead_seconds,
-                      safety=args.safety)
-    print(f"\n  --- 1投票に要る時間(窓内の相の合計) ---")
-    print(f"    p50 {b['p50']/1000:.1f}s / p90 {b['p90']/1000:.1f}s / "
-          f"p95 {b['p95']/1000:.1f}s / max {b['max_ms']/1000:.1f}s")
+    b1 = budget_advice(done, lead_seconds=args.lead_seconds,
+                       deadline_lead_seconds=args.deadline_lead_seconds,
+                       safety=args.safety)
+    print(f"\n  --- 1送信に要る時間(窓内の相の合計。参考) ---")
+    print(f"    p50 {b1['p50']/1000:.1f}s / p90 {b1['p90']/1000:.1f}s / "
+          f"p95 {b1['p95']/1000:.1f}s / max {b1['max_ms']/1000:.1f}s")
+    # ★予算はレース単位で見る。単勝→切替→馬単 は同じ締切に向かって順に走る。
+    races = [r for r in races if r.submits or r.phase_ms]
+    if races:
+        b = budget_advice(races, lead_seconds=args.lead_seconds,
+                          deadline_lead_seconds=args.deadline_lead_seconds,
+                          safety=args.safety)
+        multi = [r for r in races if r.submits >= 2]
+        print(f"\n  --- 1レースに要る時間(判断の後〜最後の受付。★予算はこちら) ---")
+        print(f"    {len(races)} レース(うち送信2回以上 {len(multi)})")
+        print(f"    p50 {b['p50']/1000:.1f}s / p90 {b['p90']/1000:.1f}s / "
+              f"p95 {b['p95']/1000:.1f}s / max {b['max_ms']/1000:.1f}s")
+        worst = sorted(races, key=lambda r: -r.need())[:5]
+        print("    遅かったレース: " + ", ".join(
+            f"{r.race_id}({r.need()/1000:.1f}s,送信{r.submits})" for r in worst))
+    else:
+        b = b1
+        print("  ★レースの区切り(「画面を先に進めます」)がログに無いため、1送信で判断します")
     print(f"\n  --- いまの設定 ---")
     print(f"    発注開始 発走-{args.lead_seconds}s / 締切 発走-{args.deadline_lead_seconds}s "
           f"→ 持ち時間 {b['have_ms']/1000:.1f}s")

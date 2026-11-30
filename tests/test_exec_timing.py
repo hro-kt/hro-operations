@@ -154,3 +154,33 @@ def test_the_estimate_says_what_it_does_not_cover():
            / "hro_operations" / "__main__.py").read_text(encoding="utf-8")
     assert "IPAT の操作だけ" in src
     assert "信号の計算と DB 往復" in src
+
+
+def test_parse_races_counts_both_submits_and_the_switch_in_between():
+    """★単勝→式別の切替→馬単 は同じ締切に向かう。1送信ずつ見ると楽観になる。"""
+    from hro_operations.exec_timing import budget_advice, parse_races
+    log = "\n".join([
+        "2026-11-21 16:16:00,000 INFO 2026112108050512: 画面を先に進めます(T-199s, 式別=win)",
+        "2026-11-21 16:16:01,000 INFO preselect: 1000ms",          # 前倒し(窓外)
+        "2026-11-21 16:18:42,400 INFO vote: 400ms",
+        "2026-11-21 16:18:42,600 INFO vote_done: 200ms",
+        "2026-11-21 16:18:43,000 INFO confirm: 400ms",
+        "2026-11-21 16:18:43,600 INFO execute: 600ms",
+        "2026-11-21 16:18:44,000 INFO receipt: 400ms",
+        "2026-11-21 16:18:45,000 INFO preselect: 1000ms",          # 窓内の切替
+        "2026-11-21 16:18:45,700 INFO vote_umatan: 700ms",
+        "2026-11-21 16:18:46,400 INFO vote_umatan: 700ms",
+        "2026-11-21 16:18:46,600 INFO vote_done: 200ms",
+        "2026-11-21 16:18:47,000 INFO confirm: 400ms",
+        "2026-11-21 16:18:47,600 INFO execute: 600ms",
+        "2026-11-21 16:18:48,000 INFO receipt: 400ms",
+        "2026-11-21 16:26:00,000 INFO 2026112105050512: 画面を先に進めます(T-199s, 式別=win)",
+    ])
+    races = parse_races(log)
+    assert len(races) == 1                          # 2本目のレースは窓が始まっていない
+    r = races[0]
+    assert r.submits == 2
+    assert r.phase_ms == 2000 + 1000 + 3000         # 単勝 + 切替 + 馬単
+    assert r.wall_ms == 6000                        # 16:18:42.000 〜 16:18:48.000
+    b = budget_advice(races, lead_seconds=79, deadline_lead_seconds=60, safety=0.99)
+    assert b["need_ms"] == 6000

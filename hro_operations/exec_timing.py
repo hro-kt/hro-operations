@@ -75,6 +75,82 @@ def parse_log(text: str) -> tuple[list[Submit], list[Submit]]:
     return done, partial
 
 
+# ★レースの区切り。race_day が判断の前に画面を進めるときに必ず出す行。
+_RACE = re.compile(r"\b(\d{16}): 画面を先に進めます")
+_TS = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[,.](\d{3})")
+
+
+@dataclass
+class RaceExec:
+    """1レースぶんの執行(券種が複数なら送信も複数)。
+
+    ★持ち時間は**レース単位**で消費される。単勝と馬単を買うレースは
+      単勝の送信 → 式別の切替(preselect) → 馬単の送信 を締切前に順に終える必要がある。
+      1送信ずつ見ると、2本目とその前の切替が予算から消える(2026-12-01 に発覚)。
+    """
+    race_id: str
+    phase_ms: int = 0            # 窓内の相の合計(2本目以降の preselect を含む)
+    wall_ms: int | None = None   # 最初の窓内の相の開始〜最後の相の終了(相の間の処理も含む)
+    submits: int = 0
+
+    def need(self) -> int:
+        return max(self.phase_ms, self.wall_ms or 0)
+
+
+def _ts_ms(line: str) -> int | None:
+    m = _TS.search(line)
+    if not m:
+        return None
+    from datetime import datetime
+    t = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+    return int(t.timestamp() * 1000) + int(m.group(2))
+
+
+def parse_races(text: str) -> list[RaceExec]:
+    """ログをレースごとに区切り、締切までに要った時間を出す。★純粋関数。
+
+    ★窓は「最初の vote 系の相」から始まる。そのレースの最初の preselect は
+      判断の前に終わっている(前倒し)ので数えないが、**窓が始まった後の**
+      preselect / session_check(2本目の券種への切替)は数える。
+    """
+    out: list[RaceExec] = []
+    cur: RaceExec | None = None
+    started = False
+    t_start: int | None = None
+    t_end: int | None = None
+
+    def _close():
+        if cur is not None and started:
+            if t_start is not None and t_end is not None and t_end >= t_start:
+                cur.wall_ms = t_end - t_start
+            out.append(cur)
+
+    for line in text.splitlines():
+        r = _RACE.search(line)
+        if r:
+            _close()
+            cur, started, t_start, t_end = RaceExec(race_id=r.group(1)), False, None, None
+            continue
+        m = _LINE.search(line)
+        if m is None or cur is None:
+            continue
+        phase, ms = m.group(1), int(m.group(2))
+        if phase in IN_WINDOW and not started:
+            started = True
+            ts = _ts_ms(line)
+            t_start = ts - ms if ts is not None else None
+        if not started:
+            continue
+        cur.phase_ms += ms
+        ts = _ts_ms(line)
+        if ts is not None:
+            t_end = ts
+        if phase == "receipt":
+            cur.submits += 1
+    _close()
+    return out
+
+
 def percentile(xs: list[float], q: float) -> float:
     """昇順でなくてよい。q は 0〜1。★numpy を引き込まない。"""
     if not xs:
@@ -130,7 +206,8 @@ def budget_advice(submits: list[Submit], *, lead_seconds: int,
       «前倒しが効いていない日» の時間で全体を悲観することになる。
     """
     have_ms = (lead_seconds - deadline_lead_seconds) * 1000.0
-    xs = [float(s.total()) for s in submits]
+    # ★レース単位(RaceExec)を渡せばそれで判断する。1送信ずつだと楽観になる。
+    xs = [float(s.need() if isinstance(s, RaceExec) else s.total()) for s in submits]
     need = upper(xs, safety)
     # 必要なぶんだけ残して、残りは遅らせられる
     slack_ms = have_ms - need
