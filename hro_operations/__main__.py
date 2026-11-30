@@ -1187,6 +1187,82 @@ def _cmd_flow_slice(args) -> int:
     return 0
 
 
+def _cmd_live_audit(args) -> int:
+    """★本番の判断を今のデータで計算し直し、食い違いと「運の範囲か」を見る。"""
+    from hro_features.config import load_config as load_features_config
+    from hro_features.db import FeatureDB
+
+    from .live_audit import audit
+
+    db = FeatureDB(load_features_config())
+    try:
+        rep = audit(db, args.d_from, args.d_to)
+    finally:
+        db.close()
+    diffs = rep["diffs"]
+    if not diffs:
+        print("判断記録(bet_decision_logs, 単勝)がありません")
+        return 1
+    print(f"=== 本番ロジックの監査 ({args.d_from}〜{args.d_to}) ===")
+    print(f"  判断したレース {len(diffs)}")
+
+    print("\n  --- 1. 本番が見ていたデータは、後から見るデータと同じか ---")
+    empty = [d for d in diffs if d.replay_empty]
+    snap = [d for d in diffs if d.snapshot_differs]
+    leads = sorted(d.live_lead for d in diffs if d.live_lead is not None)
+    if leads:
+        print(f"  決定時点スナップの古さ(発走の何秒前): 中央 {leads[len(leads) // 2]}s / "
+              f"90% {leads[min(len(leads) - 1, int(len(leads) * 0.9))]}s / 最大 {leads[-1]}s")
+    print(f"  スナップが食い違うレース: {len(snap)} / {len(diffs)}"
+          "  (後から見ると、当時より新しいスナップが在る = 当時は間に合っていなかった)")
+    if snap:
+        gaps = sorted(d.live_lead - d.replay_lead for d in snap)
+        print(f"    ずれ: 中央 {gaps[len(gaps) // 2]}s / 最大 {gaps[-1]}s")
+        for d in snap[:args.show]:
+            print(f"    {d.rid} 本番 T-{d.live_lead}s / 再計算 T-{d.replay_lead}s")
+    if empty:
+        print(f"  再計算でスコアを出せないレース: {len(empty)}(スナップが消えた/足りない)")
+
+    if rep["skips"]:
+        print("  レースごと見送った理由(バックテストはこの見送りをしない):")
+        for reason, n in rep["skips"]:
+            print(f"    {n:>3} レース: {reason}")
+
+    print("\n  --- 2. 買い目は一致するか ---")
+    both = sum(len(d.live_picks & d.replay_picks) for d in diffs)
+    live_only = [(d.rid, um) for d in diffs for um in sorted(d.live_picks - d.replay_picks)]
+    rep_only = [(d.rid, um) for d in diffs for um in sorted(d.replay_picks - d.live_picks)]
+    print(f"  一致 {both} / 本番だけ {len(live_only)} / 再計算だけ {len(rep_only)}")
+    for label, xs in (("本番だけ", live_only), ("再計算だけ", rep_only)):
+        for rid, um in xs[:args.show]:
+            print(f"    {label}: {rid} 馬番 {um}")
+    worst = max(diffs, key=lambda d: d.max_score_gap)
+    print(f"  同じ馬のスコア差の最大: {worst.max_score_gap:.4f} ({worst.rid})")
+
+    print("\n  --- 3. 成績と「運の範囲か」(払戻が確定したレースのみ) ---")
+    print(f"  {'集合':<14} {'本数':>5} {'的中':>4} {'回収率':>7} {'市場が見込む的中':>10} "
+          f"{'この的中以下の確率':>10}")
+    for label, key in (("本番の判断", "live"), ("うち購入成立", "submitted"),
+                       ("再計算の買い目", "replay")):
+        x = rep[key]
+        if not x["n"]:
+            print(f"  {label:<14} {0:>5}")
+            continue
+        print(f"  {label:<14} {x['n']:>5} {x['hits']:>4} {x['roi']:>7.4f} "
+              f"{x['expected_hits_market']:>10.1f} {x['p_hits_le_observed']:>10.3f}"
+              + (f"  (未確定 {x['unsettled']})" if x["unsettled"] else ""))
+    print("\n  --- 4. 開催日ごと(本番の判断) ---")
+    for day, x in sorted(rep["days"].items()):
+        roi = f"{x['payout'] / (x['n'] * 100.0):.2f}" if x["n"] else "  - "
+        print(f"  {day} 本数 {x['n']:>3} 的中 {x['hits']:>2} 回収率 {roi}"
+              + (f" (未確定 {x['unsettled']})" if x["unsettled"] else ""))
+    print("\n  読み方:")
+    print("   1 と 2 が食い違う → 本番はバックテストと違うものを買っている(直すべき誤り)")
+    print("   3 の確率が 0.05 を下回る → 運では説明しにくい。信号そのものを疑う")
+    print("   1・2 が一致し 3 の確率が大きい → ロジックは検証どおり動いていて、負けは運の範囲")
+    return 0
+
+
 def _cmd_flow_decompose(args) -> int:
     """★flow の利益が DM で説明できる部分から来ているのか、残差から来ているのかを測る。
 
@@ -2555,6 +2631,13 @@ def main(argv: list[str] | None = None) -> int:
     p_fs.add_argument("--max-tan-odds", type=float, default=0.0)
     p_fs.add_argument("--amount", type=int, default=100)
     p_fs.set_defaults(func=_cmd_flow_slice)
+
+    p_la = sub.add_parser("live-audit",
+                          help="★本番の判断を今のデータで計算し直し、食い違いと運の範囲かを見る")
+    p_la.add_argument("--from", dest="d_from", required=True)
+    p_la.add_argument("--to", dest="d_to", required=True)
+    p_la.add_argument("--show", type=int, default=10, help="食い違いの明細を出す件数")
+    p_la.set_defaults(func=_cmd_live_audit)
 
     p_fd2 = sub.add_parser("flow-decompose",
                            help="★flow の利益が DM由来か残差由来かを分解して測る")
