@@ -136,5 +136,5 @@ def test_the_hard_cutoff_check_comes_before_process_race():
     src = (Path(__file__).resolve().parents[1]
            / "hro_operations" / "race_day.py").read_text(encoding="utf-8")
     cut = src.index("投票締切 %s を過ぎています skip")
-    call = src.index("process_race(cfg, win_b, place_b, race, executor)")
+    call = src.index("process_race(cfg, win_b, place_b, race, executor, prepared=prepared)")
     assert cut < call, "レースの処理に入った後で締切を見ている"

@@ -403,7 +403,8 @@ def _clear_race(cfg: DayConfig, race_id: str, *, reason: str = "run-day 再実�
         conn.commit()
 
 
-def _persist_orders(cfg: DayConfig, orders: list, logs: list | None = None) -> None:
+def _persist_orders(cfg: DayConfig, orders: list, logs: list | None = None, *,
+                    decided_at: datetime | None = None) -> None:
     """発注候補を bet_orders へ、判断の根拠を bet_decision_logs へ記録する。
 
     ★以前は decision_logs を空で渡していた。「どのロジックでこう判断した」が
@@ -415,7 +416,8 @@ def _persist_orders(cfg: DayConfig, orders: list, logs: list | None = None) -> N
       前者の失敗で後者を落としてはいけない。根拠は警告だけ出して先へ進む。
     """
     from hro_moneymanager.postgres import PostgresOrderSink
-    now = datetime.now(JST)
+    # ★購入の後に記録するので、記録した時刻ではなく**判断した時刻**を残す。
+    now = decided_at or datetime.now(JST)
     sink = PostgresOrderSink(PostgresConfig.from_env(), budget_key=cfg.date,
                              decided_at=now)
     try:
@@ -595,37 +597,153 @@ def _persist_predictions(cfg: DayConfig, race: tuple[str, ...], win_b, abilities
         log.warning("%s: prediction_log 記録に失敗(監視のみ影響): %s", "".join(race), e)
 
 
-def process_race(cfg: DayConfig, win_b, place_b, race: tuple[str, ...], executor=None) -> None:
-    """1レース: 判断 → 予測ログ記録 → bet_orders 記録 → (発注があれば) 購入実行(bet_results)。
-    executor は live のとき build_day_executor で作った日次共有 executor(paper は None)。"""
+# --------------------------------------------------------------------------- #
+# 購入指示・判断の控え(結果整合)。DB への記録を購入の後に回すための安全網。
+# --------------------------------------------------------------------------- #
+
+def _pending_dir(cfg: DayConfig) -> str:
+    base = os.path.dirname(os.path.abspath(cfg.results_path))
+    return os.path.join(base, "pending_records")
+
+
+def _write_pending(cfg: DayConfig, race_id: str, orders: list, logs: list,
+                   decided_at: datetime) -> str | None:
+    """判断の瞬間に手元へ控えを書く(fsync まで)。書けなければ None。
+
+    ★数ms。DB 往復(Windows→VM)を締切前の窓から外すための代わり。
+    """
+    import pickle
+    try:
+        d = _pending_dir(cfg)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"{cfg.date}_{race_id}.pkl")
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump({"date": cfg.date, "race_id": race_id, "orders": orders,
+                         "logs": logs, "decided_at": decided_at}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return path
+    except Exception as e:   # noqa: BLE001 - 控えが書けないなら従来どおり先に DB へ
+        log.warning("%s: 判断の控えを書けません(先に DB へ記録してから買います): %s: %s",
+                    race_id, type(e).__name__, e)
+        return None
+
+
+def _flush_pending(cfg: DayConfig, path: str, orders: list, logs: list,
+                   decided_at: datetime) -> bool:
+    """控えの内容を DB に入れ、入ったら控えを消す。失敗しても例外にしない(控えが残る)。"""
+    try:
+        _persist_orders(cfg, orders, logs, decided_at=decided_at)
+    except Exception as e:   # noqa: BLE001 - 控えが残るので次の起動で入れ直す
+        log.error("★購入指示の記録に失敗(控え %s が残っています。次の run-day 起動時に"
+                  "入れ直します): %s: %s", path, type(e).__name__, e)
+        return False
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return True
+
+
+def _replay_pending(cfg: DayConfig) -> int:
+    """前回落ちたときに残った控えを DB へ入れ直す(run_day の最初)。
+
+    ★先にそのレースの bet_orders / bet_decision_logs を消してから入れる
+      (記録の途中で落ちていたら二重になるため)。bet_results には触らない
+      (購入の結果は購入の時点で記録済み)。
+    """
+    import glob
+    import pickle
+
+    import psycopg
+    n = 0
+    for path in sorted(glob.glob(os.path.join(_pending_dir(cfg), "*.pkl"))):
+        try:
+            with open(path, "rb") as f:
+                rec = pickle.load(f)
+            with psycopg.connect(PostgresConfig.from_env().conninfo) as conn:
+                conn.execute("DELETE FROM bet_orders WHERE race_id=%s AND budget_key=%s",
+                             (rec["race_id"], rec["date"]))
+                conn.execute("DELETE FROM bet_decision_logs WHERE race_id=%s AND budget_key=%s",
+                             (rec["race_id"], rec["date"]))
+                conn.commit()
+            day_cfg = replace(cfg, date=rec["date"])
+            if _flush_pending(day_cfg, path, rec["orders"], rec["logs"], rec["decided_at"]):
+                n += 1
+                log.warning("前回の控えを記録しました: %s %s(判断 %s)",
+                            rec["date"], rec["race_id"], rec["decided_at"])
+        except Exception as e:   # noqa: BLE001 - 入れ直せなくても開催日は止めない
+            log.error("★控え %s を記録できません: %s: %s", path, type(e).__name__, e)
+    return n
+
+
+def prepare_race(cfg: DayConfig, race_id: str) -> bool:
+    """判断の前(preselect と同じ時刻)に済ませられる DB 仕事。成功したら True。
+
+    ★古い記録の退避は判断に依らない。締切前の窓から外す。
+    """
+    try:
+        _clear_race(cfg, race_id)
+        return True
+    except Exception as e:   # noqa: BLE001 - 失敗したら process_race が自分でやる
+        log.warning("%s: 事前の記録整理に失敗(判断の後にやり直します): %s: %s",
+                    race_id, type(e).__name__, e)
+        return False
+
+
+def process_race(cfg: DayConfig, win_b, place_b, race: tuple[str, ...], executor=None,
+                 *, prepared: bool = False) -> None:
+    """1レース: 判断 → (手元の控え) → 購入実行 → 購入指示・判断の記録(DB) → 予測ログ。
+    executor は live のとき build_day_executor で作った日次共有 executor(paper は None)。
+
+    ★締切までの持ち時間に乗るのは «判断 → 購入» だけにする(70秒前判断に向けて)。
+      - 古い記録の退避(_clear_race)は判断の**前**(prepare_race、preselect と同じ時刻)。
+        prepared=False(no_wait / verify)のときだけここで行う。
+      - 購入指示と判断の記録(DB)は購入の**後**。結果整合: 判断の瞬間に手元へ控え
+        (pickle + fsync、数ms)を書き、DB に入ったら消す。プロセスが落ちても次の
+        run_day 起動時に控えから DB へ入れ直す(_replay_pending)。
+        decided_at は**判断の時刻**のまま残す(記録した時刻ではない)。
+      - 控えが書けないとき(ディスク異常)だけ、従来どおり DB に入れてから買う。
+    """
     race_id = "".join(race)
     logs: list = []
     t0 = time.monotonic()
     abilities, orders = decide_orders(cfg, win_b, place_b, race, logs=logs)
+    decided_at = datetime.now(JST)
     t_decide = time.monotonic()
     # ★購入指示1件ごとに「どの戦略の版に基づくか」を持たせる。これが税務上の
     #   「この馬券はこの戦略に基づく」の実体になる。
     #   BetOrder は frozen なので replace で入れ替える(代入すると例外で開催日が止まる)。
     if cfg.strategy_version_id is not None:
         orders = [replace(o, strategy_version_id=cfg.strategy_version_id) for o in orders]
-    try:
+    if not prepared:
         _clear_race(cfg, race_id)  # 再実行/古い残骸を除去してから記録(冪等)
-        if not orders:
-            log.info("%s: 発注なし(live odds未取得 or 条件を満たす候補なし)", race_id)
-            # ★買わなかったレースこそ理由を残す。「なぜ今日は3件しか買っていないのか」は
-            #   却下の記録が無いと答えられない(2026-10-04 の『全然ダメそう』がその形)。
-            _persist_orders(cfg, [], logs)
-            return
-        # ★購入指示と判断の記録は**買う前に**残す(税務上「この判断で買った」の実体)。
-        _persist_orders(cfg, orders, logs)    # bet_orders(admin「購入指示」)+ 判断の記録
-        # ★判断から発注までの内訳。exec-timing がこの行で「投票開始→馬番入力」を測る
-        #   (70秒前判断に向けて、締切までの持ち時間を食う処理を見える化する)。
-        log.info("%s: 発注へ(判断 %dms / 記録 %dms)", race_id,
-                 int((t_decide - t0) * 1000), int((time.monotonic() - t_decide) * 1000))
+    if not orders:
+        log.info("%s: 発注なし(live odds未取得 or 条件を満たす候補なし)", race_id)
+        # ★買わなかったレースこそ理由を残す。「なぜ今日は3件しか買っていないのか」は
+        #   却下の記録が無いと答えられない(2026-10-04 の『全然ダメそう』がその形)。
+        try:
+            _persist_orders(cfg, [], logs, decided_at=decided_at)
+        finally:
+            if abilities is not None:
+                _persist_predictions(cfg, race, win_b, abilities)
+        return
+    pending = _write_pending(cfg, race_id, orders, logs, decided_at)
+    if pending is None:
+        # 控えが無いまま買うと、落ちたときに購入指示が残らない。従来どおり先に DB へ。
+        _persist_orders(cfg, orders, logs, decided_at=decided_at)
+    # ★判断から発注までの内訳。exec-timing がこの行で「投票開始→馬番入力」を測る。
+    log.info("%s: 発注へ(判断 %dms / 記録 %dms)", race_id,
+             int((t_decide - t0) * 1000), int((time.monotonic() - t_decide) * 1000))
+    try:
         res = execute_orders(cfg, orders, executor)   # 実行 → JSONL + bet_results
     finally:
-        # ★監視用の全馬予測は締切に関係ない。購入の**後**に回す(以前は判断と購入の
-        #   間で DB 往復を1回払っていた)。購入で例外が出ても残す。
+        # ★購入で例外が出ても記録は残す(買ったかどうかに関わらず「こう判断した」の証拠)。
+        if pending is not None:
+            _flush_pending(cfg, pending, orders, logs, decided_at)
+        # 監視用の全馬予測は締切に関係ない。最後に回す。
         if abilities is not None:
             _persist_predictions(cfg, race, win_b, abilities)
     # ★相対パスのままログに出すと「どこにあるの」になる(2026-10-17 に実際に聞かれた)。
@@ -805,6 +923,8 @@ def run_day(cfg: DayConfig, *, no_wait: bool = False) -> int:
     # ★記録に要るスキーマを**先に**確かめる。足りないと全レースで例外を吐きながら
     #   1件も買わない(process_race は1レースの失敗で日を止めない作りのため)。
     check_schema(cfg)
+    # ★前回落ちて DB に入らなかった購入指示・判断の控えがあれば、先に入れ直す。
+    _replay_pending(cfg)
     # ★この日の購入指示が依拠する戦略の版。稼働した設定そのものから起こす
     #   (手で書いた宣言は後から書いたのではと疑われる余地が残る)。
     cfg.strategy_version_id = _resolve_strategy_version(cfg)
@@ -953,6 +1073,7 @@ def _run_races(cfg: DayConfig, races, win_b, place_b, executor, *, verify: bool,
     processed = 0
     for race, hasso in races:
         race_id = "".join(race)
+        prepared = False
         if not (verify or no_wait):
             fresh = _refresh_hasso(cfg, race, hasso)
             if fresh != hasso:
@@ -1000,6 +1121,7 @@ def _run_races(cfg: DayConfig, races, win_b, place_b, executor, *, verify: bool,
                     log.info("%s: 画面を先に進めます(T-%ds, 式別=%s)",
                              race_id, cfg.lead_seconds + lead, shikibetsu)
                     pre(race_id, shikibetsu)
+                    prepared = prepare_race(cfg, race_id)
                     wait = (deadline - datetime.now(JST)).total_seconds()
                 log.info("%s: 発走%s の T-%ds(%s)まで %.0fs 待機",
                          race_id, hasso, cfg.lead_seconds,
@@ -1007,7 +1129,7 @@ def _run_races(cfg: DayConfig, races, win_b, place_b, executor, *, verify: bool,
                 if wait > 0:
                     time.sleep(wait)
         try:
-            process_race(cfg, win_b, place_b, race, executor)
+            process_race(cfg, win_b, place_b, race, executor, prepared=prepared)
             processed += 1
         except Exception:  # 1レースの失敗で開催日全体を止めない
             log.exception("%s: 処理失敗(継続)", race_id)
