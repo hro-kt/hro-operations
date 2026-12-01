@@ -765,7 +765,8 @@ def _cmd_flow_backtest(args) -> int:
                   f"{d['tan']:>6.1f} {d['fuku']:>6.1f} {d['payout']:>6,}  {d['note']}")
         print("  ※実測=判断に使ったスナップが発走の何秒前か。配信遅れで当日これが"
               "手元にあったとは限らない(締切前の到着は flow-usable で確認する)")
-    print("  ※払戻は確定複勝(パリミュチュエル)。判断時のオッズでは払われない")
+    _kind = "単勝" if getattr(args, "bet_type", "fuku") == "tan" else "複勝"
+    print(f"  ※払戻は確定{_kind}(パリミュチュエル)。判断時のオッズでは払われない")
     if getattr(args, "record", None):
         _record_evidence(args, kind="flow-backtest",
                          bet_type=getattr(args, "bet_type", "fuku"),
