@@ -600,23 +600,34 @@ def process_race(cfg: DayConfig, win_b, place_b, race: tuple[str, ...], executor
     executor は live のとき build_day_executor で作った日次共有 executor(paper は None)。"""
     race_id = "".join(race)
     logs: list = []
+    t0 = time.monotonic()
     abilities, orders = decide_orders(cfg, win_b, place_b, race, logs=logs)
+    t_decide = time.monotonic()
     # ★購入指示1件ごとに「どの戦略の版に基づくか」を持たせる。これが税務上の
     #   「この馬券はこの戦略に基づく」の実体になる。
     #   BetOrder は frozen なので replace で入れ替える(代入すると例外で開催日が止まる)。
     if cfg.strategy_version_id is not None:
         orders = [replace(o, strategy_version_id=cfg.strategy_version_id) for o in orders]
-    if abilities is not None:
-        _persist_predictions(cfg, race, win_b, abilities)  # 全馬予測を監視用に保存(発注有無に関わらず)
-    _clear_race(cfg, race_id)  # 再実行/古い残骸を除去してから記録(冪等)
-    if not orders:
-        log.info("%s: 発注なし(live odds未取得 or 条件を満たす候補なし)", race_id)
-        # ★買わなかったレースこそ理由を残す。「なぜ今日は3件しか買っていないのか」は
-        #   却下の記録が無いと答えられない(2026-10-04 の『全然ダメそう』がその形)。
-        _persist_orders(cfg, [], logs)
-        return
-    _persist_orders(cfg, orders, logs)    # bet_orders(admin「購入指示」)+ 判断の記録
-    res = execute_orders(cfg, orders, executor)   # 実行 → JSONL + bet_results
+    try:
+        _clear_race(cfg, race_id)  # 再実行/古い残骸を除去してから記録(冪等)
+        if not orders:
+            log.info("%s: 発注なし(live odds未取得 or 条件を満たす候補なし)", race_id)
+            # ★買わなかったレースこそ理由を残す。「なぜ今日は3件しか買っていないのか」は
+            #   却下の記録が無いと答えられない(2026-10-04 の『全然ダメそう』がその形)。
+            _persist_orders(cfg, [], logs)
+            return
+        # ★購入指示と判断の記録は**買う前に**残す(税務上「この判断で買った」の実体)。
+        _persist_orders(cfg, orders, logs)    # bet_orders(admin「購入指示」)+ 判断の記録
+        # ★判断から発注までの内訳。exec-timing がこの行で「投票開始→馬番入力」を測る
+        #   (70秒前判断に向けて、締切までの持ち時間を食う処理を見える化する)。
+        log.info("%s: 発注へ(判断 %dms / 記録 %dms)", race_id,
+                 int((t_decide - t0) * 1000), int((time.monotonic() - t_decide) * 1000))
+        res = execute_orders(cfg, orders, executor)   # 実行 → JSONL + bet_results
+    finally:
+        # ★監視用の全馬予測は締切に関係ない。購入の**後**に回す(以前は判断と購入の
+        #   間で DB 往復を1回払っていた)。購入で例外が出ても残す。
+        if abilities is not None:
+            _persist_predictions(cfg, race, win_b, abilities)
     # ★相対パスのままログに出すと「どこにあるの」になる(2026-10-17 に実際に聞かれた)。
     #   cwd はジョブの起動元によって変わるので、絶対パスで出す。
     log.info("%s: %d件発注 -> %s (intended=%d円) DB+追記=%s",

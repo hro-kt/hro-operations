@@ -77,6 +77,10 @@ def parse_log(text: str) -> tuple[list[Submit], list[Submit]]:
 
 # ★レースの区切り。race_day が判断の前に画面を進めるときに必ず出す行。
 _RACE = re.compile(r"\b(\d{16}): 画面を先に進めます")
+# 投票開始の時刻。race_day が待機に入るときに出す行(秒まで正確: 発走は分単位、リードは整数秒)。
+#   例: "… 2026111403030305: 発走1105 の T-79s(10:43:41)まで 112s 待機"
+_ACT = re.compile(r"\b(\d{16}): 発走\S* の T-\d+s\((\d\d:\d\d:\d\d)\)まで")
+_PRE = re.compile(r"\b(\d{16}): 発注へ\(判断 (\d+)ms / 記録 (\d+)ms\)")
 _TS = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[,.](\d{3})")
 
 
@@ -92,8 +96,17 @@ class RaceExec:
     phase_ms: int = 0            # 窓内の相の合計(2本目以降の preselect を含む)
     wall_ms: int | None = None   # 最初の窓内の相の開始〜最後の相の終了(相の間の処理も含む)
     submits: int = 0
+    # ★投票開始の時刻(待機ログの «T-79s(HH:MM:SS)»)〜**最後の execute の終わり**。
+    #   締切に間に合ったかを決めるのはこれ。判断の計算・DB記録・残高確認も含み、
+    #   受付番号の読み取り(購入成立の後)は含まない。
+    act_to_exec_ms: int | None = None
+    pre_ms: int | None = None    # 投票開始〜最初の馬番入力(判断・記録・残高確認)
+    decide_ms: int | None = None  # うち判断の計算(「発注へ(判断 Xms / 記録 Yms)」行)
+    record_ms: int | None = None  # うち購入指示の記録
 
     def need(self) -> int:
+        if self.act_to_exec_ms is not None:
+            return self.act_to_exec_ms
         return max(self.phase_ms, self.wall_ms or 0)
 
 
@@ -118,11 +131,20 @@ def parse_races(text: str) -> list[RaceExec]:
     started = False
     t_start: int | None = None
     t_end: int | None = None
+    t_act: int | None = None
+    t_exec: int | None = None
 
     def _close():
         if cur is not None and started:
             if t_start is not None and t_end is not None and t_end >= t_start:
                 cur.wall_ms = t_end - t_start
+            # ★execute まで届かなかったレース(落としたレース)は、諦めた時刻までを数える。
+            #   捨てると «間に合ったレースだけの» 都合の良い分布になる。
+            t_last = t_exec if t_exec is not None else t_end
+            if t_act is not None and t_last is not None and t_last >= t_act:
+                cur.act_to_exec_ms = t_last - t_act
+            if t_act is not None and t_start is not None and t_start >= t_act:
+                cur.pre_ms = t_start - t_act
             out.append(cur)
 
     for line in text.splitlines():
@@ -130,6 +152,17 @@ def parse_races(text: str) -> list[RaceExec]:
         if r:
             _close()
             cur, started, t_start, t_end = RaceExec(race_id=r.group(1)), False, None, None
+            t_act = t_exec = None
+            continue
+        a = _ACT.search(line)
+        if a and cur is not None and a.group(1) == cur.race_id:
+            ts = _ts_ms(line)
+            if ts is not None:
+                t_act = _clock_on_day(ts, a.group(2))
+            continue
+        p = _PRE.search(line)
+        if p and cur is not None and p.group(1) == cur.race_id:
+            cur.decide_ms, cur.record_ms = int(p.group(2)), int(p.group(3))
             continue
         m = _LINE.search(line)
         if m is None or cur is None:
@@ -145,10 +178,19 @@ def parse_races(text: str) -> list[RaceExec]:
         ts = _ts_ms(line)
         if ts is not None:
             t_end = ts
+            if phase == "execute":
+                t_exec = ts
         if phase == "receipt":
             cur.submits += 1
     _close()
     return out
+
+
+def _clock_on_day(ts_ms: int, hhmmss: str) -> int:
+    """ログ行の日付に «HH:MM:SS» を載せた時刻(ms)。★待機行は投票開始より前に出るので同じ日。"""
+    from datetime import datetime
+    d = datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d")
+    return int(datetime.strptime(f"{d} {hhmmss}", "%Y-%m-%d %H:%M:%S").timestamp() * 1000)
 
 
 def percentile(xs: list[float], q: float) -> float:

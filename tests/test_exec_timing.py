@@ -184,3 +184,43 @@ def test_parse_races_counts_both_submits_and_the_switch_in_between():
     assert r.wall_ms == 6000                        # 16:18:42.000 〜 16:18:48.000
     b = budget_advice(races, lead_seconds=79, deadline_lead_seconds=60, safety=0.99)
     assert b["need_ms"] == 6000
+
+
+def _race_log(*, with_exec: bool = True) -> str:
+    lines = [
+        "2026-11-21 16:16:00,000 INFO 2026112108050512: 画面を先に進めます(T-199s, 式別=win)",
+        "2026-11-21 16:16:01,000 INFO preselect: 1000ms",
+        "2026-11-21 16:16:01,100 INFO 2026112108050512: 発走16:20 の T-79s(16:18:41)まで 100s 待機",
+        "2026-11-21 16:18:41,900 INFO 2026112108050512: 発注へ(判断 500ms / 記録 300ms)",
+        "2026-11-21 16:18:42,400 INFO vote: 400ms",
+        "2026-11-21 16:18:42,600 INFO vote_done: 200ms",
+        "2026-11-21 16:18:43,000 INFO confirm: 400ms",
+    ]
+    if with_exec:
+        lines += ["2026-11-21 16:18:43,600 INFO execute: 600ms",
+                  "2026-11-21 16:18:44,000 INFO receipt: 400ms"]
+    return "\n".join(lines)
+
+
+def test_the_budget_runs_from_the_act_time_to_the_last_execute():
+    """★締切に効くのは «投票開始〜最後の購入する»。判断・記録は含め、受付の読取は含めない。"""
+    from hro_operations.exec_timing import parse_races
+    r = parse_races(_race_log())[0]
+    assert r.act_to_exec_ms == 2600              # 16:18:41.000 〜 16:18:43.600
+    assert r.pre_ms == 1000                      # 〜 最初の vote の開始 16:18:42.000
+    assert (r.decide_ms, r.record_ms) == (500, 300)
+    assert r.need() == 2600
+
+
+def test_a_race_that_never_reached_execute_counts_until_it_gave_up():
+    from hro_operations.exec_timing import parse_races
+    r = parse_races(_race_log(with_exec=False))[0]
+    assert r.act_to_exec_ms == 2000              # 〜 confirm の終わり 16:18:43.000
+
+
+def test_the_act_line_of_another_race_is_not_taken():
+    from hro_operations.exec_timing import parse_races
+    log = _race_log().replace("2026112108050512: 発走", "2026112105050512: 発走")
+    r = parse_races(log)[0]
+    assert r.act_to_exec_ms is None
+    assert r.need() == max(r.phase_ms, r.wall_ms)

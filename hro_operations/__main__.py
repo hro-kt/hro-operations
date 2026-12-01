@@ -2338,8 +2338,24 @@ def _cmd_exec_timing(args) -> int:
                           deadline_lead_seconds=args.deadline_lead_seconds,
                           safety=args.safety)
         multi = [r for r in races if r.submits >= 2]
-        print(f"\n  --- 1レースに要る時間(判断の後〜最後の受付。★予算はこちら) ---")
+        timed = [r for r in races if r.act_to_exec_ms is not None]
+        print(f"\n  --- 1レースに要る時間(★予算はこちら) ---")
         print(f"    {len(races)} レース(うち送信2回以上 {len(multi)})")
+        print(f"    投票開始〜最後の「購入する」で測れたもの {len(timed)} / {len(races)}"
+              "(判断・記録・残高確認を含み、受付番号の読取は含まない)。"
+              "測れないものは馬番入力〜最後の受付で代用")
+        pres = [float(r.pre_ms) for r in timed if r.pre_ms is not None]
+        if pres:
+            from .exec_timing import percentile as _pc
+            print(f"    うち投票開始〜馬番入力(判断・記録・残高確認): "
+                  f"p50 {_pc(pres, .5)/1000:.1f}s / p95 {_pc(pres, .95)/1000:.1f}s / "
+                  f"max {max(pres)/1000:.1f}s")
+        dec = [float(r.decide_ms) for r in races if r.decide_ms is not None]
+        rec = [float(r.record_ms) for r in races if r.record_ms is not None]
+        if dec:
+            from .exec_timing import percentile as _pc
+            print(f"      判断の計算 p50 {_pc(dec, .5):.0f}ms / max {max(dec):.0f}ms、"
+                  f"購入指示の記録 p50 {_pc(rec, .5):.0f}ms / max {max(rec):.0f}ms")
         print(f"    p50 {b['p50']/1000:.1f}s / p90 {b['p90']/1000:.1f}s / "
               f"p95 {b['p95']/1000:.1f}s / max {b['max_ms']/1000:.1f}s")
         worst = sorted(races, key=lambda r: -r.need())[:5]
@@ -2372,8 +2388,9 @@ def _cmd_exec_timing(args) -> int:
         print(f"  ★投票を始めたのに receipt に届かなかった塊が {len(real)} 件 "
               f"(p50 {xs and sorted(xs)[len(xs)//2]/1000:.1f}s / max {max(xs)/1000:.1f}s)。"
               "失敗した投票も窓を食う。これを無視すると都合の良い分布になる")
-    print("  ★この見積もりは **IPAT の操作だけ**。信号の計算と DB 往復は"
-          "この前に在り、ここには入っていない。詰めるときはその分も見ること")
+    print("  ★「投票開始〜最後の購入する」で測れたレースは、信号の計算と DB 往復も含む。"
+          "測れなかったレース(2026-12-01 より前のログで待機行が無い等)は **IPAT の操作だけ**で、"
+          "信号の計算と DB 往復はこの前に在り、入っていない")
     return 0
 
 
