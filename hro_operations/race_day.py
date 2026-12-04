@@ -127,6 +127,9 @@ class DayConfig:
     confirm_live: bool = False
     ipat_recipe: str | None = None      # レシピ JSON(hro-buyer ipat show-recipe の雛形を実画面で調整)
     ipat_headless: bool = True
+    # ★1レースの全券種(単勝+馬単１着ながし)を購入予定リストにまとめ、確認・送信を1回にする。
+    #   既定 False。hro-buyer `ipat dry-vote --race-orders` で実画面を確かめてから有効にする。
+    ipat_combine_race: bool = False
     ipat_screenshot_dir: str | None = None
     manual_confirm: bool = False        # 確認画面ごとに端末で y を求める(半自動)
     max_amount_per_order: int = 0       # live 必須(>0)
@@ -552,7 +555,7 @@ def build_day_executor(cfg: DayConfig):
         sale_provider=PostgresSaleProvider(pg),
         recipe_path=cfg.ipat_recipe, headless=cfg.ipat_headless,
         screenshot_dir=cfg.ipat_screenshot_dir, manual_confirm=cfg.manual_confirm,
-        preload_budget_key=cfg.date,
+        preload_budget_key=cfg.date, combine_race=cfg.ipat_combine_race,
     )
 
 

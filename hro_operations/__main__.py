@@ -73,6 +73,9 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ipat-recipe", default=None,
                    help="IPAT 画面レシピ JSON(hro-buyer ipat show-recipe の雛形を dry-vote で検証したもの)")
     p.add_argument("--ipat-no-headless", action="store_true", help="live: ブラウザを表示して実行")
+    p.add_argument("--ipat-combine-race", action="store_true",
+                   help="live: 1レースの全券種(単勝+馬単１着ながし)をまとめて1回で送信する"
+                        "(hro-buyer ipat dry-vote --race-orders で確認してから使う)")
     p.add_argument("--ipat-screenshot-dir", default=None, help="live: 確認/受付/エラー画面のスクショ保存先")
     p.add_argument("--manual-confirm", action="store_true",
                    help="live: 確認画面ごとに端末で y を求める(半自動。最初はこれを推奨)")
@@ -213,6 +216,7 @@ def _cfg(args):
         confirm_live=args.confirm_live,
         ipat_recipe=args.ipat_recipe,
         ipat_headless=not args.ipat_no_headless,
+        ipat_combine_race=bool(getattr(args, "ipat_combine_race", False)),
         ipat_screenshot_dir=args.ipat_screenshot_dir,
         manual_confirm=args.manual_confirm,
         max_amount_per_order=args.max_amount_per_order,

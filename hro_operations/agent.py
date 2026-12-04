@@ -466,6 +466,10 @@ def _b_flow_day_windows(a: dict):
                 "--max-amount-per-order", str(p["max_per_order"]),
                 "--max-amount-per-day", str(p["max_per_day"]),
                 "--ipat-screenshot-dir", os.path.join(os.path.expanduser("~"), "ipat_shots")]
+        # ★1レースまとめ投票(単勝+馬単ながし)。ジョブ引数か、投票する機(Windows)の
+        #   環境変数 HRO_IPAT_COMBINE_RACE=1 で有効にする(エージェントの再起動が要る)。
+        if a.get("combine_race") or os.environ.get("HRO_IPAT_COMBINE_RACE") == "1":
+            cmd.append("--ipat-combine-race")
     return (cmd, os.path.join(_home(), "hro-operations"), {})
 
 
